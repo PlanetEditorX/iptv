@@ -11,7 +11,6 @@ import sys
 import time
 import random
 import urllib.parse
-from datetime import datetime, timedelta
 
 from quality_raw import (
     quality_score,
@@ -32,9 +31,6 @@ LIVE_URLS_FILE = SOURCES_DIR / "live_urls.txt"
 CHANNEL_LIST_FILE = SOURCES_DIR / "channel_list.txt"
 BLACKLIST_FILE = SOURCES_DIR / "blacklist.txt"
 
-UPSTREAM_FAIL_FILE = STATE_DIR / "upstream_fail.json"
-UPSTREAM_BLOCKLIST_FILE = STATE_DIR / "upstream_blocklist.json"
-
 # ============================
 # 全局变量
 # ============================
@@ -47,10 +43,11 @@ URL_SOURCE = {}              # URL → 上游源
 SOURCE_TOTAL = defaultdict(int)
 SOURCE_FAIL = defaultdict(int)
 
-UPSTREAM_FAIL = defaultdict(int)
-UPSTREAM_BLOCKLIST = {}
-
 FILTERED_LOG = defaultdict(list)
+
+# 输出选项（命令行入口会覆盖）
+SORT_MODE = "local_high"
+SET_GROUP = "true"
 
 # 最低源数量
 MINI_RAW_URLS = 5
@@ -103,6 +100,11 @@ def is_numeric_channel(name: str) -> bool:
 def normalize_name(name: str) -> str:
     raw = name.strip().upper()
 
+    # CCTV5+ / CCTV-5+ / CCTV5PLUS 必须保留 "+"，否则会被并入 CCTV5
+    m_plus = re.match(r"CCTV[- ]?0?(\d+)\s*(\+|PLUS)", raw)
+    if m_plus:
+        return f"CCTV{m_plus.group(1)}+"
+
     m = re.match(r"CCTV[- ]?0?(\d+)", raw)
     if m:
         return f"CCTV{m.group(1)}"
@@ -113,7 +115,7 @@ def normalize_name(name: str) -> str:
 
     cleaned = re.sub(r"(4K|8K|HD|FHD|UHD|超清|高清|标清|频道|综合)$", "", raw)
     cleaned = re.sub(r"\d+[MPKp]+$", "", cleaned)
-    cleaned = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]+", "", cleaned)
+    cleaned = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9+]+", "", cleaned)
 
     return cleaned
 
@@ -164,13 +166,14 @@ def normalize_url(url: str) -> str:
     path = re.sub(r"\.m3u8.*$", ".m3u8", path)
     path = re.sub(r"\.flv.*$", ".flv", path)
 
+    # scheme / host 统一小写；fragment 不参与服务端请求，直接丢弃以避免重复
     return urlunparse((
-        parsed.scheme,
-        parsed.netloc,
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
         path,
         parsed.params,
         sorted_query,
-        parsed.fragment
+        ""
     ))
 
 # ============================
@@ -334,6 +337,25 @@ def detect_and_sort_urls(name, urls, is_entertainment=False):
 
     return sorted(results.keys(), key=lambda u: results[u], reverse=True)
 
+# 同一频道在 TXT / M3U 两次输出中只排序一次
+SORTED_CACHE = {}
+
+def get_sorted_urls(name, urls, is_entertainment=False):
+    key = (name, is_entertainment)
+    if key not in SORTED_CACHE:
+        SORTED_CACHE[key] = detect_and_sort_urls(name, urls, is_entertainment)
+    return SORTED_CACHE[key]
+
+def score_of(url):
+    return cache.get(normalize_url(url), {}).get("score", 0)
+
+def split_by_quality(sorted_urls):
+    """远程源分级：高 >90 / 中 80~90 / 低 <=80"""
+    high = [u for u in sorted_urls if score_of(u) > 90]
+    mid = [u for u in sorted_urls if 80 < score_of(u) <= 90]
+    low = [u for u in sorted_urls if score_of(u) <= 80]
+    return high, mid, low
+
 # ============================
 # TXT 输出
 # ============================
@@ -383,17 +405,9 @@ def build_output_txt(channels, mode, whitelist_order):
             local_urls = [u for u in raw_urls if is_local_source(u)]
             remote_urls = [u for u in raw_urls if not is_local_source(u)]
 
-            # 远程源按质量排序（只检测一次）
-            sorted_remote = detect_and_sort_urls(name, remote_urls)
-
-            # 直接从缓存读取（不会触发检测）
-            def score_of(u):
-                return cache.get(normalize_url(u), {}).get("score", 0)
-
-            # 分级（只执行一次）
-            high_remote = [u for u in sorted_remote if score_of(u) > 90]
-            mid_remote  = [u for u in sorted_remote if 80 <= score_of(u) <= 90]
-            low_remote  = [u for u in sorted_remote if score_of(u) < 80]
+            # 远程源按质量排序（同一频道只检测一次，TXT/M3U 复用）
+            sorted_remote = get_sorted_urls(name, remote_urls)
+            high_remote, mid_remote, low_remote = split_by_quality(sorted_remote)
 
             # 根据启用情况选择远程源
             use_high = high_remote if ENABLE_HIGH else []
@@ -442,7 +456,7 @@ def build_output_txt(channels, mode, whitelist_order):
             if is_numeric_channel(name):
                 continue
 
-            urls = detect_and_sort_urls(name, raw_urls, is_entertainment=True)
+            urls = get_sorted_urls(name, raw_urls, is_entertainment=True)
 
             for url in urls:
                 lines.append(f"{name},{url}")
@@ -460,11 +474,16 @@ LOGO_BASES = [
     "https://gitee.com/cquptxiong/live/raw/main/tv/"
 ]
 
+LOGO_CACHE = {}
+
 def build_output_m3u(channels, mode, whitelist_order):
     lines = []
     lines.append("#EXTM3U")
 
     def get_logo(name):
+        if name in LOGO_CACHE:
+            return LOGO_CACHE[name]
+
         if name.startswith("CCTV"):
             num = name.replace("CCTV", "")
             filename_main = f"CCTV-{num}.png"
@@ -476,23 +495,21 @@ def build_output_m3u(channels, mode, whitelist_order):
         filename_main = urllib.parse.quote(filename_main)
         filename_alt  = urllib.parse.quote(filename_alt)
 
-        for base in LOGO_BASES:
-            url = base + filename_main
-            try:
-                if requests.head(url, timeout=1.5).status_code == 200:
-                    return url
-            except:
-                pass
+        found = None
+        for filename in (filename_main, filename_alt):
+            for base in LOGO_BASES:
+                url = base + filename
+                try:
+                    if requests.head(url, timeout=1.5).status_code == 200:
+                        found = url
+                        break
+                except:
+                    pass
+            if found:
+                break
 
-        for base in LOGO_BASES:
-            url = base + filename_alt
-            try:
-                if requests.head(url, timeout=1.5).status_code == 200:
-                    return url
-            except:
-                pass
-
-        return None
+        LOGO_CACHE[name] = found
+        return found
 
     def get_group(name):
         # 白名单中的频道归为“电视频道”，否则归为“媒体频道”
@@ -540,17 +557,9 @@ def build_output_m3u(channels, mode, whitelist_order):
             local_urls = [u for u in raw_urls if is_local_source(u)]
             remote_urls = [u for u in raw_urls if not is_local_source(u)]
 
-            # 远程源按质量排序（只检测一次）
-            sorted_remote = detect_and_sort_urls(name, remote_urls)
-
-            # 直接从缓存读取（不会触发检测）
-            def score_of(u):
-                return cache.get(normalize_url(u), {}).get("score", 0)
-
-            # 分级（只执行一次）
-            high_remote = [u for u in sorted_remote if score_of(u) > 90]
-            mid_remote  = [u for u in sorted_remote if 80 <= score_of(u) <= 90]
-            low_remote  = [u for u in sorted_remote if score_of(u) < 80]
+            # 远程源按质量排序（同一频道只检测一次，TXT/M3U 复用）
+            sorted_remote = get_sorted_urls(name, remote_urls)
+            high_remote, mid_remote, low_remote = split_by_quality(sorted_remote)
 
             # 根据启用情况选择远程源
             use_high = high_remote if ENABLE_HIGH else []
@@ -581,6 +590,9 @@ def build_output_m3u(channels, mode, whitelist_order):
             # ============================
             # 找到最佳远程源（第一个 score>0 的远程源）
             # ============================
+            if not urls:
+                continue
+
             best_remote = next(
                 (u for u in urls if not is_local_source(u) and score_of(u) > 0),
                 None
@@ -590,7 +602,7 @@ def build_output_m3u(channels, mode, whitelist_order):
             # 输出 M3U
             # ============================
             tvg_id = name
-            logo = get_logo(name)
+            logo = get_logo(name) or ""
             group = get_group(name)
 
             # 根据 SET_GROUP 决定是否输出 group-title
@@ -637,50 +649,21 @@ def build_output_m3u(channels, mode, whitelist_order):
     return "\n".join(lines)
 
 # ============================
-# 上游源失败统计
+# 上游源统计（只写本 job 的统计，失败判定/拉黑在 merge 阶段统一处理）
 # ============================
 
-def update_upstream_fail(live_sources):
-    global UPSTREAM_FAIL, UPSTREAM_BLOCKLIST
+def save_source_stats(mode, live_sources):
+    stats = {}
+    for src, _label in live_sources:
+        stats[src] = {
+            "total": SOURCE_TOTAL.get(src, 0),
+            "failed": SOURCE_FAIL.get(src, 0),
+        }
+        if stats[src]["total"] == 0:
+            print(f"[source] {src} 未取到任何源（可能被墙/失效）")
 
-    today = time.strftime("%Y-%m-%d")
-    updated = []
-
-    for src, label in live_sources:
-        total = SOURCE_TOTAL.get(src, 0)
-        failed = SOURCE_FAIL.get(src, 0)
-
-        if total == 0:
-            failed = 1
-            total = 1
-
-        if failed == total:
-            UPSTREAM_FAIL[src] += 1
-            print(f"[source] {src} 全部失败（连续 {UPSTREAM_FAIL[src]} 次）")
-
-            if UPSTREAM_FAIL[src] >= 10:
-                remove_date = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
-                UPSTREAM_BLOCKLIST[src] = {
-                    "fail_time": today,
-                    "remove_time": remove_date
-                }
-                print(f"[source] {src} 连续 10 次失败 → 已永久删除")
-                continue
-
-            updated.append((src, label))
-        else:
-            UPSTREAM_FAIL[src] = 0
-            updated.append((src, label))
-
-    with LIVE_URLS_FILE.open("w", encoding="utf-8") as f:
-        for src, label in updated:
-            if label:
-                f.write(f"{src}${label}\n")
-            else:
-                f.write(f"{src}\n")
-
-    save_json(UPSTREAM_BLOCKLIST_FILE, UPSTREAM_BLOCKLIST)
-    save_json(UPSTREAM_FAIL_FILE, UPSTREAM_FAIL)
+    save_json(STATE_DIR / f"source_stats_{mode}.json", stats)
+    print(f"[source] 已写入 source_stats_{mode}.json（{len(stats)} 个上游）")
 
 # ============================
 # 主流程
@@ -688,6 +671,7 @@ def update_upstream_fail(live_sources):
 
 def load_live_urls():
     items = []
+    seen = set()
     with LIVE_URLS_FILE.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -697,7 +681,11 @@ def load_live_urls():
                 url, name = line.split("$", 1)
             else:
                 url, name = line, ""
-            items.append((url.strip(), name.strip()))
+            url, name = url.strip(), name.strip()
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            items.append((url, name))
     return items
 
 def load_channel_whitelist():
@@ -723,11 +711,13 @@ def load_blacklist():
                     bl.append(key)
     return bl
 
+HTTP_SESSION = requests.Session()
+
 def fetch_text(url, timeout=8, retries=3):
     print(f"[fetch] {url}")
     for attempt in range(1, retries + 1):
         try:
-            r = requests.get(url, timeout=timeout)
+            r = HTTP_SESSION.get(url, timeout=timeout)
             r.raise_for_status()
             if not r.encoding or r.encoding.lower() == "iso-8859-1":
                 r.encoding = r.apparent_encoding
@@ -736,6 +726,7 @@ def fetch_text(url, timeout=8, retries=3):
             if attempt == retries:
                 print(f"  >>> Skip {url}")
                 return ""
+            time.sleep(min(2 ** (attempt - 1), 4))
 
 def main(mode):
     # 强制创建 output 目录，避免 GitHub Actions 报错
@@ -785,14 +776,13 @@ def main(mode):
     )
 
     # ============================
-    # 上游源失败统计（核心逻辑）
+    # 上游源统计（失败判定交给 merge 阶段，避免多 job 并发写同一状态文件）
     # ============================
-    update_upstream_fail(live_sources)
+    save_source_stats(mode, live_sources)
 
     print("\n[done] 构建完成\n")
 
 if __name__ == "__main__":
-    global SORT_MODE,SET_GROUP
     # 类型
     mode = sys.argv[1] if len(sys.argv) > 1 else "cctv"
     # 排序

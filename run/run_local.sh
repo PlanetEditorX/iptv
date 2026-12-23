@@ -47,36 +47,15 @@ echo "=== 构建 卫视 ==="
 python3 scripts/build_job.py satellite "$SORT_MODE"
 
 # -----------------------------
-# 5. 合并 cache.json
+# 5. 合并 cache.json（本地没有 merged/ 时保留现有缓存）
 # -----------------------------
 echo "=== 合并 cache.json ==="
 python3 scripts/merge_cache.py
 
 # -----------------------------
-# 6. 合并最终输出
+# 6. 合并最终输出（M3U / TXT / README / 状态文件统一由脚本生成）
 # -----------------------------
 echo "=== 合并最终输出 ==="
-
-mkdir -p output
-
-echo "=== 合并 TXT ==="
-echo "#EXTM3U" > output/channels_all.txt
-for f in output/channels_*.txt; do
-    echo "合并：$f"
-    cat "$f" >> output/channels_all.txt
-    echo "" >> output/channels_all.txt
-done
-
-echo "=== 合并 M3U ==="
-echo "#EXTM3U" > output/channels_all.m3u
-for f in output/channels_*.m3u; do
-    echo "合并：$f"
-    grep -a -h -v "#EXTM3U" "$f" >> output/channels_all.m3u
-done
-
-# -----------------------------
-# 7. 生成 README
-# -----------------------------
 python3 scripts/merge_state_files.py
 
 echo "=== IPTV 本地构建完成 ==="

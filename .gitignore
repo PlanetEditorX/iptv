@@ -1,7 +1,9 @@
 scripts/__pycache__/
 sources/state/raw_results_*.json
+sources/state/source_stats_*.json
 output/channels_cctv.*
 output/channels_satellite.*
-output/filtered_cctv.json
-output/filtered_satellite.json
+output/channels_entertainment.*
+output/filtered_*.json
+merged/
 venv/

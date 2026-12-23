@@ -3,6 +3,13 @@ name: IPTV Build All
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
+permissions:
+  contents: write
+
+concurrency:
+  group: iptv-build
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +32,7 @@ jobs:
   # ============================
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 300
     strategy:
       matrix:
         name: [cctv, satellite, entertainment]
@@ -51,13 +59,14 @@ jobs:
           name: output-${{ matrix.name }}
           path: output/
 
-      # 上传 raw_results + cache
+      # 上传 raw_results + cache + 上游统计（每个 job 独立文件，避免竞态）
       - name: Upload state artifact
         uses: actions/upload-artifact@v4
         with:
           name: state-${{ matrix.name }}
           path: |
             sources/state/raw_results_${{ matrix.name }}.json
+            sources/state/source_stats_${{ matrix.name }}.json
             sources/state/cache.json
 
   # ============================
@@ -82,14 +91,14 @@ jobs:
           echo
 
       # ============================
-      # 恢复 raw_results
+      # 恢复逐 job 的状态文件
       # ============================
       - name: Restore state files
         run: |
-          echo "=== 恢复 raw_results_* ==="
+          echo "=== 恢复 raw_results / source_stats ==="
           mkdir -p sources/state
           cp merged/state-*/raw_results_*.json sources/state/ || true
-
+          cp merged/state-*/source_stats_*.json sources/state/ || true
 
       # ============================
       # 合并 cache.json（关键步骤）
@@ -99,59 +108,13 @@ jobs:
           python3 scripts/merge_cache.py
 
       # ============================
-      # 合并频道输出
+      # 合并频道输出 + 统一判断
+      # （M3U/TXT/README/stream_fail/upstream/live_urls 全部由脚本生成，
+      #   TXT 从最终 M3U 重建，不再 shell 追加，避免历史内容累积）
       # ============================
-      - name: Merge outputs
+      - name: Merge outputs and state files
         run: |
-          mkdir -p output
-          shopt -s nullglob
-          shopt -s globstar
-
-          echo "=== 查找所有 M3U 文件 ==="
-          find merged -name "channels_*.m3u"
-
-          echo "=== 输出每个 M3U 的前 100 行（用于调试） ==="
-          for f in $(find merged -name "channels_*.m3u"); do
-            echo "----- $f -----"
-            head -n 100 "$f" || true
-            echo
-          done
-
-          echo "=== 合并 TXT ==="
-          touch output/channels_all.txt
-
-          txt_files=( $(find merged -name "channels_*.txt") )
-
-          if [ ${#txt_files[@]} -eq 0 ]; then
-            echo "⚠️ 没有任何 TXT 文件可合并" >> output/channels_all.txt
-          else
-            for f in "${txt_files[@]}"; do
-              echo "合并：$f"
-              cat "$f" >> output/channels_all.txt
-              echo "" >> output/channels_all.txt
-            done
-          fi
-
-          echo "=== 合并 M3U ==="
-          echo "#EXTM3U" > output/channels_all.m3u
-
-          m3u_files=( $(find merged -name "channels_*.m3u") )
-
-          if [ ${#m3u_files[@]} -eq 0 ]; then
-            echo "⚠️ 没有任何 M3U 文件可合并"
-          else
-            for f in "${m3u_files[@]}"; do
-              echo "合并：$f"
-              grep -a -h -v "#EXTM3U" "$f" >> output/channels_all.m3u || true
-            done
-          fi
-
-      # ============================
-      # 统一判断（stream_fail / upstream_blocklist / live_urls / README）
-      # ============================
-      - name: Merge state files
-        run: |
-          python3 scripts/merge_state_files.py
+          python3 scripts/merge_state_files.py --from merged
 
       - name: Upload final merged output
         uses: actions/upload-artifact@v4
@@ -160,12 +123,13 @@ jobs:
           path: output/
 
       # ============================
-      # 清理 raw_results
+      # 清理逐 job 临时状态（不提交）
       # ============================
-      - name: Cleanup raw_results
+      - name: Cleanup temp state
         run: |
-          echo "=== 清理 raw结果 ==="
+          echo "=== 清理 raw结果 / 上游统计 ==="
           rm -f sources/state/raw_results_*.json || true
+          rm -f sources/state/source_stats_*.json || true
 
           echo "=== 清理 黑名单过滤  ==="
           rm -f merged/output-*/filtered_*.json || true

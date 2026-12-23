@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 from pathlib import Path
@@ -9,11 +10,19 @@ STATE_DIR = SOURCES_DIR / "state"
 OUTPUT_DIR = ROOT / "output"
 
 M3U_FILE = OUTPUT_DIR / "channels_all.m3u"
+TXT_FILE = OUTPUT_DIR / "channels_all.txt"
 README_FILE = ROOT / "README.md"
+CHANNEL_LIST_FILE = SOURCES_DIR / "channel_list.txt"
 
 STREAM_FAIL_FILE = STATE_DIR / "stream_fail.json"
 UPSTREAM_BLOCKLIST_FILE = STATE_DIR / "upstream_blocklist.json"
+UPSTREAM_FAIL_FILE = STATE_DIR / "upstream_fail.json"
 LIVE_URLS_FILE = SOURCES_DIR / "live_urls.txt"
+
+# 各模式输出合并顺序
+MODE_ORDER = ["cctv", "satellite", "entertainment"]
+
+UPSTREAM_BLOCK_THRESHOLD = 10
 
 # ============================
 # JSON 工具
@@ -45,7 +54,61 @@ def is_local_source(url: str) -> bool:
     )
 
 # ============================
-# 解析最终 M3U（带 score / resolution / rank / local）
+# 合并各模式 M3U（唯一入口，TXT 由最终 M3U 生成）
+# ============================
+
+def merge_m3u_files(src_root):
+    root = Path(src_root)
+    if not root.exists():
+        print(f"❌ 源目录不存在：{root}")
+        return False
+
+    files = [p for p in root.rglob("channels_*.m3u") if p.name != M3U_FILE.name]
+    if not files:
+        if M3U_FILE.exists():
+            print("（没有各模式 M3U，沿用现有 channels_all.m3u 重建派生文件）")
+            return True
+        return False
+
+    def sort_key(p: Path):
+        m = re.match(r"channels_(\w+)\.m3u$", p.name)
+        mode = m.group(1) if m else ""
+        idx = MODE_ORDER.index(mode) if mode in MODE_ORDER else len(MODE_ORDER)
+        return (idx, str(p))
+
+    files.sort(key=sort_key)
+
+    lines = ["#EXTM3U"]
+    seen = set()
+
+    for f in files:
+        print(f"合并：{f}")
+        last_extinf = None
+        for line in f.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line == "#EXTM3U":
+                continue
+            if line.startswith("#EXTINF"):
+                last_extinf = line
+                continue
+            if not last_extinf:
+                continue
+            key = (last_extinf, line)
+            if key in seen:
+                last_extinf = None
+                continue
+            seen.add(key)
+            lines.append(last_extinf)
+            lines.append(line)
+            last_extinf = None
+
+    M3U_FILE.parent.mkdir(parents=True, exist_ok=True)
+    M3U_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"✅ channels_all.m3u：{len(seen)} 条源")
+    return True
+
+# ============================
+# 解析最终 M3U（带 score / resolution / rank / local / group）
 # ============================
 
 def parse_m3u():
@@ -70,12 +133,14 @@ def parse_m3u():
             m_res   = re.search(r'resolution="([^"]+)"', line)
             m_rank  = re.search(r'rank="(\d+)"', line)
             m_local = re.search(r'local="(yes|no)"', line)
+            m_group = re.search(r'group-title="([^"]*)"', line)
 
             last_info = {
                 "score": float(m_score.group(1)) if m_score else 0,
                 "resolution": m_res.group(1) if m_res else "N/A",
                 "rank": int(m_rank.group(1)) if m_rank else 0,
                 "local": m_local.group(1) if m_local else "no",
+                "group": m_group.group(1) if m_group else "",
             }
 
         elif line and not line.startswith("#") and last_name:
@@ -88,13 +153,49 @@ def parse_m3u():
     return channels
 
 # ============================
-# 频道类型
+# 由最终 M3U 生成 TXT（不使用 shell 追加，避免历史内容累积）
 # ============================
 
+def build_txt_from_m3u():
+    channels = parse_m3u()
+    if not channels:
+        return
+
+    blocks = []
+    for group in ("电视频道", "媒体频道"):
+        lines = []
+        for name, items in channels.items():
+            if items[0]["group"] != group:
+                continue
+            for x in items:
+                lines.append(f"{name},{x['url']}")
+            lines.append("")
+        if lines:
+            blocks.append(f"{group},#genre#")
+            blocks.extend(lines)
+
+    TXT_FILE.write_text("\n".join(blocks).strip() + "\n", encoding="utf-8")
+    print(f"✅ channels_all.txt：{sum(1 for l in blocks if l and not l.endswith('#genre#'))} 条")
+
+# ============================
+# 频道类型（以白名单为准，避免 CHC 之类被误判为媒体频道）
+# ============================
+
+def load_whitelist():
+    names = set()
+    if CHANNEL_LIST_FILE.exists():
+        for line in CHANNEL_LIST_FILE.read_text(encoding="utf-8").splitlines():
+            name = line.strip()
+            if name:
+                names.add(name)
+    return names
+
+WHITELIST = load_whitelist()
+
 def get_channel_type(name: str) -> str:
-    if name.startswith("CCTV"):
+    if name in WHITELIST:
         return "tv"
-    if name.endswith("卫视"):
+    if name.startswith("CCTV") or name.endswith("卫视"):
         return "tv"
     return "entertainment"
 
@@ -136,52 +237,113 @@ def build_channel_report(channels):
     return report
 
 # ============================
-# stream_fail / upstream_blocklist
+# 上游失败统计（cross-job，唯一写入点）
+# ============================
+
+def update_upstream():
+    stats_files = sorted(STATE_DIR.glob("source_stats_*.json"))
+    upstream_fail = load_json(UPSTREAM_FAIL_FILE)
+    blocklist = load_json(UPSTREAM_BLOCKLIST_FILE)
+
+    if not stats_files:
+        print("（未找到 source_stats_*.json，跳过上游失败统计）")
+        return upstream_fail, blocklist
+
+    # 多个 job 的上游统计先聚合
+    agg = {}
+    for f in stats_files:
+        data = load_json(f)
+        for src, info in data.items():
+            try:
+                total = int(info.get("total", 0) or 0)
+                failed = int(info.get("failed", 0) or 0)
+            except (TypeError, ValueError):
+                total, failed = 0, 0
+            if total == 0:
+                total, failed = 1, 1
+            cur = agg.setdefault(src, {"total": 0, "failed": 0})
+            cur["total"] += total
+            cur["failed"] += failed
+
+    cst = timezone(timedelta(hours=8))
+    now = datetime.now(cst)
+    today = now.strftime("%Y-%m-%d")
+
+    for src, cur in agg.items():
+        if cur["failed"] >= cur["total"]:
+            upstream_fail[src] = int(upstream_fail.get(src, 0) or 0) + 1
+            print(f"[upstream] {src} 全部失败（连续 {upstream_fail[src]} 次）")
+            if upstream_fail[src] >= UPSTREAM_BLOCK_THRESHOLD:
+                blocklist[src] = {
+                    "fail_time": today,
+                    "remove_time": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
+                }
+                print(f"[upstream] {src} 连续 {UPSTREAM_BLOCK_THRESHOLD} 次失败 → 已加入黑名单")
+        else:
+            upstream_fail[src] = 0
+
+    for src in blocklist:
+        upstream_fail.pop(src, None)
+
+    save_json(UPSTREAM_BLOCKLIST_FILE, blocklist)
+    return upstream_fail, blocklist
+
+# ============================
+# stream_fail（按本轮实际探测过的 URL 统计，裁剪历史条目）
 # ============================
 
 def recompute_fail(channels):
-    stream_fail = load_json(STREAM_FAIL_FILE)
-    upstream_blocklist = load_json(UPSTREAM_BLOCKLIST_FILE)
+    old = load_json(STREAM_FAIL_FILE)
 
-    for name, items in channels.items():
-        for x in items:
-            url = x["url"]
-            score = x["score"]
+    # 优先用 raw_results_*：本轮探测过的全部 URL（含失败源）
+    observed = {}
+    for f in sorted(STATE_DIR.glob("raw_results_*.json")):
+        for url, info in load_json(f).items():
+            ok = bool(info.get("ok")) and float(info.get("score", 0) or 0) > 0
+            observed[url] = observed.get(url, False) or ok
 
-            # 本地源不参与失败统计
-            if x["local"] == "yes":
-                stream_fail[url] = 0
-                continue
+    # 本地调试没有 raw_results 时退回最终 M3U
+    if not observed:
+        for items in channels.values():
+            for x in items:
+                observed[x["url"]] = observed.get(x["url"], False) or x["score"] > 0
 
-            if score > 0:
-                stream_fail[url] = 0
-            else:
-                stream_fail[url] = stream_fail.get(url, 0) + 1
+    stream_fail = {}
+    for url, ok in observed.items():
+        stream_fail[url] = 0 if ok else int(old.get(url, 0) or 0) + 1
 
-    return stream_fail, upstream_blocklist
+    return stream_fail
 
 # ============================
-# 清理 live_urls（不删除本地源）
+# 清理 live_urls（不删除本地源，去重）
 # ============================
 
-def rebuild_live_urls(upstream_blocklist):
+def rebuild_live_urls(blocklist):
     if not LIVE_URLS_FILE.exists():
-        return
+        return set()
 
     new_lines = []
+    seen = set()
     for line in LIVE_URLS_FILE.read_text(encoding="utf-8").splitlines():
-        url = line.split("$")[0]
-        if url not in upstream_blocklist:
-            new_lines.append(line)
+        raw = line.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        url = raw.split("$")[0].strip()
+        if not url or url in seen or url in blocklist:
+            continue
+        seen.add(url)
+        new_lines.append(raw)
 
-    LIVE_URLS_FILE.write_text("\n".join(new_lines), encoding="utf-8")
+    content = "\n".join(new_lines)
+    if content:
+        content += "\n"
+    LIVE_URLS_FILE.write_text(content, encoding="utf-8")
+    return seen
 
 # ============================
 # 生成 README（基于远程源统计）
 # ============================
 def build_readme(report):
-    import re
-
     # 自然排序键
     def natural_key(name: str):
         parts = re.split(r'(\d+)', name)
@@ -205,35 +367,28 @@ def build_readme(report):
     lines.append(f"- **已过滤频道数：** {removed_channels}")
     lines.append(f"- **总可用远程源数：** {total_usable}\n\n")
 
+    def append_table(items):
+        lines.append("| 频道 | 可用源 | 最佳分辨率 | 最高得分 | 状态 |")
+        lines.append("|------|--------|------------|----------|------|")
+        for name, info in items:
+            status = "❌ 过滤" if info["removed"] else "✅ 保留"
+            lines.append(
+                f"| {name} | {info['usable']} | {info['best_res']} | {info['best_score']:.1f} | {status} |"
+            )
+        lines.append("")
+
     # 电视频道（Markdown 表格）
     lines.append("## 电视频道（远程源统计）\n")
-    lines.append("| 频道 | 可用源 | 最佳分辨率 | 最高得分 | 状态 |")
-    lines.append("|------|--------|------------|----------|------|")
-
     tv_items = [(name, info) for name, info in report.items() if info["type"] == "tv"]
-    tv_items.sort(key=lambda x: natural_key(x[0]))  # 自然排序
-
-    for name, info in tv_items:
-        status = "❌ 过滤" if info["removed"] else "✅ 保留"
-        lines.append(
-            f"| {name} | {info['usable']} | {info['best_res']} | {info['best_score']:.1f} | {status} |"
-        )
-
-    lines.append("")
+    tv_items.sort(key=lambda x: natural_key(x[0]))
+    append_table(tv_items)
 
     # 媒体频道（同样使用 Markdown 表格）
     ent_items = [(name, info) for name, info in report.items() if info["type"] == "entertainment"]
     if ent_items:
         lines.append("## 媒体频道（远程源统计）\n")
-        lines.append("| 频道 | 可用源 | 最佳分辨率 | 最高得分 | 状态 |")
-        lines.append("|------|--------|------------|----------|------|")
         ent_items.sort(key=lambda x: natural_key(x[0]))
-        for name, info in ent_items:
-            status = "❌ 过滤" if info["removed"] else "✅ 保留"
-            lines.append(
-                f"| {name} | {info['total']} | {info['best_res']} | {info['best_score']:.1f} | {status} |"
-            )
-        lines.append("")
+        append_table(ent_items)
 
     README_FILE.write_text("\n".join(lines), encoding="utf-8")
 
@@ -241,20 +396,41 @@ def build_readme(report):
 # 主流程
 # ============================
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="合并 M3U、生成 TXT/README、更新状态文件")
+    parser.add_argument(
+        "--from",
+        dest="src",
+        default=str(OUTPUT_DIR),
+        help="各模式 channels_*.m3u 所在目录（CI 传 merged，本地用 output）",
+    )
+    args = parser.parse_args(argv)
+
+    print("=== 合并各模式 M3U ===")
+    if not merge_m3u_files(args.src):
+        print("（没有可合并的 channels_*.m3u，保留现有产物不动）")
+        return
+
     print("=== 解析最终 M3U ===")
     channels = parse_m3u()
 
     print("=== 构建频道报表（仅远程源） ===")
     report = build_channel_report(channels)
 
-    print("=== 更新失败统计 ===")
-    stream_fail, upstream_blocklist = recompute_fail(channels)
-    save_json(STREAM_FAIL_FILE, stream_fail)
-    save_json(UPSTREAM_BLOCKLIST_FILE, upstream_blocklist)
+    print("=== 更新上游失败统计 ===")
+    upstream_fail, blocklist = update_upstream()
 
     print("=== 清理 live_urls ===")
-    rebuild_live_urls(upstream_blocklist)
+    kept_sources = rebuild_live_urls(blocklist)
+    upstream_fail = {k: v for k, v in upstream_fail.items() if k in kept_sources}
+    save_json(UPSTREAM_FAIL_FILE, upstream_fail)
+
+    print("=== 更新失败统计 ===")
+    stream_fail = recompute_fail(channels)
+    save_json(STREAM_FAIL_FILE, stream_fail)
+
+    print("=== 生成 TXT ===")
+    build_txt_from_m3u()
 
     print("=== 生成 README ===")
     build_readme(report)

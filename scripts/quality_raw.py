@@ -3,6 +3,7 @@ import time
 import threading
 import subprocess
 import json
+import shutil
 import tempfile
 from pathlib import Path
 from PIL import Image
@@ -24,7 +25,7 @@ CACHE_FILE = STATE_DIR / "cache.json"
 cache_lock = threading.Lock()
 cache = {}
 RAW_RESULTS = {}
-EXPIRE_SECONDS = 12 * 3600
+EXPIRE_SECONDS = 24 * 3600
 
 # ============================
 # JSON 工具
@@ -83,40 +84,41 @@ def probe_stream(url, timeout=5):
         return False, 0, 0, 0
 
 # ============================
-# ffmpeg：首帧延迟
+# ffmpeg：抓首帧（同时得到首帧延迟 + 清晰度）
 # ============================
 
-def measure_first_frame_delay(url, timeout=5):
+def capture_first_frame(url, timeout=8):
+    """
+    一次 ffmpeg 调用同时得到：是否可解析、首帧耗时（秒）、Laplacian 清晰度
+    :return: (ok, delay, blur)
+    """
+    tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False).name
+    start = time.time()
     try:
-        cmd = ["ffmpeg", "-v", "quiet", "-i", url, "-vframes", "1", "-f", "null", "-"]
-        run_silent(cmd, timeout=timeout)
-        return 1.0
-    except:
-        return 999
+        run_silent(
+            ["ffmpeg", "-v", "quiet", "-y", "-i", url, "-vframes", "1", tmp],
+            timeout=timeout
+        )
+        elapsed = time.time() - start
 
-# ============================
-# ffmpeg：截图 + 清晰度（Laplacian）
-# ============================
-
-def snapshot_blur_score(url, timeout=5):
-    try:
-        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False).name
-        cmd = ["ffmpeg", "-v", "quiet", "-y", "-i", url, "-vframes", "1", tmp]
-        run_silent(cmd, timeout=timeout)
+        if not Path(tmp).exists() or Path(tmp).stat().st_size == 0:
+            return False, 999.0, 0.0
 
         img = Image.open(tmp).convert("L")
-        arr = np.array(img)
-        return cv2.Laplacian(arr, cv2.CV_64F).var()
-    except:
-        return 0
+        blur = float(cv2.Laplacian(np.array(img), cv2.CV_64F).var())
+        return True, min(elapsed, 5.0), blur
+    except Exception:
+        return False, 999.0, 0.0
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 # ============================
-# ffmpeg：检测静态画面（帧差）
+# ffmpeg：检测静态画面（单次调用抓多帧）
 # ============================
 
-def is_static_stream(url, timeout=8, frames=5, interval=1.0, threshold=20):
+def is_static_stream(url, timeout=12, frames=4, interval=1.0, threshold=20):
     """
-    通过连续采样多帧判断是否为静态画面
+    通过连续采样多帧判断是否为静态画面（一次 ffmpeg 抓多帧，减少进程开销）
     :param url: 流地址
     :param timeout: 总超时
     :param frames: 采样帧数（至少3）
@@ -124,57 +126,45 @@ def is_static_stream(url, timeout=8, frames=5, interval=1.0, threshold=20):
     :param threshold: 相邻帧平均像素差的阈值（越大越宽松）
     :return: True 表示静态画面
     """
+    tmpdir = tempfile.mkdtemp(prefix="static_")
+    pattern = str(Path(tmpdir) / "f_%02d.jpg")
+
     try:
-        import cv2
-        import numpy as np
-        import tempfile
-        import time
-        import subprocess
+        cmd = [
+            "ffmpeg", "-v", "quiet", "-y",
+            "-i", url,
+            "-vf", f"fps=1/{interval}",
+            "-frames:v", str(frames),
+            pattern
+        ]
+        run_silent(cmd, timeout=timeout)
 
-        # 临时文件列表
-        tmp_files = []
-        for i in range(frames):
-            tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False).name
-            tmp_files.append(tmp)
-
-        # 抓取 frames 帧，每帧间隔 interval 秒
-        for i, tmp in enumerate(tmp_files):
-            cmd = ["ffmpeg", "-v", "quiet", "-y", "-i", url, "-vframes", "1", tmp]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout / frames)
-            if i < frames - 1:
-                time.sleep(interval)
-
-        # 读取所有帧为灰度图
         imgs = []
-        for tmp in tmp_files:
-            img = Image.open(tmp).convert("L")
-            imgs.append(np.array(img))
-            # 删除临时文件
-            Path(tmp).unlink(missing_ok=True)
+        for f in sorted(Path(tmpdir).glob("f_*.jpg")):
+            try:
+                if f.stat().st_size > 0:
+                    imgs.append(np.array(Image.open(f).convert("L")))
+            finally:
+                f.unlink(missing_ok=True)
 
-        if len(imgs) < 2:
+        # 帧数不足无法判断，保守认为不是静态（避免误杀）
+        if len(imgs) < 3:
             return False
 
-        # 计算相邻帧之间的像素差绝对值均值
         diffs = []
         for i in range(len(imgs) - 1):
-            diff = cv2.absdiff(imgs[i], imgs[i+1])
-            mean_diff = np.mean(diff)
-            diffs.append(mean_diff)
+            diffs.append(np.mean(cv2.absdiff(imgs[i], imgs[i+1])))
 
-        # 取平均差值和差异性（标准差）
         avg_diff = np.mean(diffs)
         std_diff = np.std(diffs)
 
-        # 判断：平均差异小于阈值 并且 差异变化很小（稳定静态）
-        if avg_diff < threshold and std_diff < (threshold * 0.5):
-            return True
-        else:
-            return False
+        return bool(avg_diff < threshold and std_diff < (threshold * 0.5))
 
-    except Exception as e:
+    except Exception:
         # 出错时保守认为不是静态（避免误杀）
         return False
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 # ============================
 # 正态分布观感映射：raw_score → 0~100
@@ -204,10 +194,9 @@ def quality_score(url, source="unknown"):
 
     # 2. ffprobe / ffmpeg 检测
     ok, w, h, bitrate = probe_stream(url)
-    delay = measure_first_frame_delay(url)
-    blur = snapshot_blur_score(url)
+    frame_ok, delay, blur = capture_first_frame(url)
 
-    failed = (not ok) or (w == 0) or (h == 0)
+    failed = (not ok) or (not frame_ok) or (w == 0) or (h == 0)
 
     # 3. 静态画面检测（假频道）
     if not failed:
@@ -224,10 +213,9 @@ def quality_score(url, source="unknown"):
     else:
         resolution_score = (w * h) / 50000
         blur_score = min(blur / 20, 20)
-        bitrate_score = 0
         delay_penalty = min(delay, 5) * 15
 
-        raw_score = resolution_score + blur_score + bitrate_score - delay_penalty
+        raw_score = resolution_score + blur_score - delay_penalty
 
     # 5. 映射到 0~100
     final_score = map_to_0_100(raw_score)
@@ -278,7 +266,7 @@ def cleanup_cache():
                 new_cache[url] = info
             continue
 
-        # 正常源：标准 TTL（24 小时）
+        # 正常源：标准 TTL（24 小时，与每日定时构建间隔一致）
         if now - ts < EXPIRE_SECONDS:
             new_cache[url] = info
 

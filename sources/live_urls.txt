@@ -6,13 +6,6 @@ https://t.freetv.fun/m3u/playlist.m3u$freetv.fun
 https://gh-proxy.com/raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u$vbskycn-iptv4
 https://gh-proxy.com/raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv6.m3u$vbskycn-iptv6
 https://live.zbds.top/tv/iptv4.txt$直播电视IPV4
-https://d.kstore.dev/download/12441/ds9.txt$电视接口
-https://orange-band-8374.lovereallyworld.workers.dev$cf接口
-https://iptv-org.github.io/iptv/index.m3u$iptv-org
-https://t.freetv.fun/m3u/playlist.m3u$freetv.fun
-https://gh-proxy.com/raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv4.m3u$vbskycn-iptv4
-https://gh-proxy.com/raw.githubusercontent.com/vbskycn/iptv/refs/heads/master/tv/iptv6.m3u$vbskycn-iptv6
-https://live.zbds.top/tv/iptv4.txt$直播电视IPV4
 https://develop202.github.io/migu_video/interface.txt$咪咕IPTV
 https://raw.githubusercontent.com/PizazzGY/TV/master/output/user_result.txt$潇洒AI直播
 https://raw.githubusercontent.com/PizazzGY/TV/master/output/user_result.m3u$潇洒AI直播
@@ -28,7 +21,6 @@ http://1.94.31.214/live/live9/dgtv.txt$DGTV接口
 http://west.shaonv.me/tvbox/live.txt$天空接口
 https://wget.la/https://raw.githubusercontent.com/nianxinmj/nxpz/refs/heads/main/lib/live.txt$念心接口
 https://wget.la/https://raw.githubusercontent.com/Wirili/IPTV/main/live.txt$Wirili接口
-https://wget.la/https://raw.githubusercontent.com/develop202/migu_video/refs/heads/main/interface.txt$migu1接口
 https://wget.la/github.com/fafa002/yf2025/blob/main/yiyifafa.txt$yifa接口
 https://wget.la/https://raw.githubusercontent.com/Supprise0901/TVBox_live/main/live.txt$Box1接口
 https://wget.la/https://raw.githubusercontent.com/yoursmile66/TVBox/main/live.txt$Box2接口
