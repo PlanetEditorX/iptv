@@ -245,7 +245,12 @@ def parse_m3u(content, channels, source_url=None, from_local_spider=False):
         line = line.strip()
         if line.startswith("#EXTINF"):
             if "," in line:
-                last_name = line.split(",", 1)[1].strip()
+                name = line.split(",", 1)[1].strip()
+                # 少数列表写成 "#EXTINF:-1,tvg-id=... ,频道名"（属性在第一个逗号之后），
+                # 此时频道名在最后一个逗号之后
+                if re.match(r'^[A-Za-z][\w-]*="', name) and "," in name:
+                    name = name.rsplit(",", 1)[1].strip()
+                last_name = name
         elif line and not line.startswith("#") and last_name:
             add_channel(channels, last_name, line, source_url, from_local_spider)
             last_name = None

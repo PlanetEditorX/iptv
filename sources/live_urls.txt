@@ -27,3 +27,8 @@ https://pan.vma.cc/pan/down.php/350735607a786faaaa69aa5bbe3a3078.txt$Web2接口
 https://raw.githubusercontent.com/imDazui/Tvlist-awesome-m3u-m3u8/master/m3u/%E7%A7%BB%E5%8A%A8ipv6.m3u$Tvlist-awesome-m3u-m3u8
 https://raw.githubusercontent.com/zilong7728/Collect-IPTV/refs/heads/main/best_sorted.m3u$zilong7728/Collect-IPTV
 https://taoiptv.com/lives/51025.txt?token=722e5e98f73c4440$taoiptv
+https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/index.m3u$fanmingming
+https://raw.githubusercontent.com/fanmingming/live/main/tv/m3u/itv.m3u$fanmingming-itv
+https://raw.githubusercontent.com/BurningC4/Chinese-IPTV/master/TV-IPV4.m3u$BurningC4
+https://raw.githubusercontent.com/whpsky/iptv/main/CHINATV.txt$whpsky
+https://raw.githubusercontent.com/whpsky/iptv/main/CHINATV.m3u$whpsky-m3u
