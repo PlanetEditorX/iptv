@@ -129,8 +129,21 @@ def is_good_url(u: str) -> bool:
         return False
     if u.endswith("$"):
         return False
-    bad = ["udp/", "rtp/", "://239.", "://224."]
-    return not any(k in u for k in bad)
+
+    # 真正的组播协议不可远程播放
+    low = u.lower()
+    if low.startswith(("rtp://", "udp://")):
+        return False
+
+    # 目标主机就是组播地址时不可用；http 代理（udpxy）路径里的 /rtp/239.x 是可用源
+    try:
+        host = urllib.parse.urlparse(u).hostname or ""
+    except ValueError:
+        return False
+    if host.startswith(("239.", "224.")):
+        return False
+
+    return True
 
 def is_local_source(url: str, from_local_spider=False) -> bool:
     u = url.lower()
