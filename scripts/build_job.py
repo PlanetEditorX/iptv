@@ -14,6 +14,7 @@ import urllib.parse
 
 from quality_raw import (
     quality_score,
+    phash_distance,
     cache,
     save_all
 )
@@ -358,10 +359,52 @@ def detect_and_sort_urls(name, urls, is_entertainment=False):
 # 同一频道在 TXT / M3U 两次输出中只排序一次
 SORTED_CACHE = {}
 
+# 同一频道名下的源，首帧指纹应基本一致（同一时刻同一节目）
+PHASH_MAX_DISTANCE = 12
+PHASH_MIN_SAMPLES = 4
+
+def filter_consistent(name, urls):
+    """
+    剔除与同频道其他源画面完全不一致的源（名字冒充/广告台）。
+    只有当至少有 4 条源带指纹、且某条源与其余所有源都不相似时才剔除。
+    """
+    if len(urls) < PHASH_MIN_SAMPLES:
+        return urls
+
+    hashed = []
+    for u in urls:
+        h = cache.get(normalize_url(u), {}).get("phash")
+        if isinstance(h, int):
+            hashed.append((u, h))
+
+    if len(hashed) < PHASH_MIN_SAMPLES:
+        return urls
+
+    dropped = set()
+    for u, h in hashed:
+        agree = sum(
+            1 for v, g in hashed
+            if v != u and phash_distance(h, g) <= PHASH_MAX_DISTANCE
+        )
+        if agree == 0:
+            dropped.add(u)
+
+    if not dropped:
+        return urls
+
+    # 安全阀：剔除超过一半、或剩余不足 2 条时视为「判断不确定」，全保留
+    if len(dropped) * 2 >= len(urls) or len(urls) - len(dropped) < 2:
+        print(f"[phash] {name} 画面分歧过大（{len(dropped)}/{len(urls)}），跳过一致性过滤", flush=True)
+        return urls
+
+    print(f"[phash] {name} 剔除 {len(dropped)} 个画面与同频道不一致的源", flush=True)
+    return [u for u in urls if u not in dropped]
+
 def get_sorted_urls(name, urls, is_entertainment=False):
     key = (name, is_entertainment)
     if key not in SORTED_CACHE:
-        SORTED_CACHE[key] = detect_and_sort_urls(name, urls, is_entertainment)
+        sorted_urls = detect_and_sort_urls(name, urls, is_entertainment)
+        SORTED_CACHE[key] = filter_consistent(name, sorted_urls)
     return SORTED_CACHE[key]
 
 def score_of(url):

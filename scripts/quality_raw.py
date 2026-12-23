@@ -3,6 +3,7 @@ import time
 import threading
 import subprocess
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -84,13 +85,36 @@ def probe_stream(url, timeout=5):
         return False, 0, 0, 0
 
 # ============================
-# ffmpeg：抓首帧（同时得到首帧延迟 + 清晰度）
+# 首帧指纹（dHash 64 位，用于同频道画面一致性）
+# ============================
+
+def frame_phash(img_gray):
+    """9x8 灰度差分哈希：同一画面/同一频道同时刻应高度一致"""
+    try:
+        small = cv2.resize(img_gray, (9, 8), interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+
+    diff = small[:, 1:] > small[:, :-1]
+    bits = 0
+    for v in diff.flatten():
+        bits = (bits << 1) | int(bool(v))
+    return bits
+
+def phash_distance(a, b):
+    try:
+        return bin(int(a) ^ int(b)).count("1")
+    except (TypeError, ValueError):
+        return 99
+
+# ============================
+# ffmpeg：抓首帧（同时得到首帧延迟 + 清晰度 + 指纹）
 # ============================
 
 def capture_first_frame(url, timeout=8):
     """
-    一次 ffmpeg 调用同时得到：是否可解析、首帧耗时（秒）、Laplacian 清晰度
-    :return: (ok, delay, blur)
+    一次 ffmpeg 调用同时得到：是否可解析、首帧耗时（秒）、Laplacian 清晰度、dHash
+    :return: (ok, delay, blur, phash)
     """
     tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False).name
     start = time.time()
@@ -102,43 +126,63 @@ def capture_first_frame(url, timeout=8):
         elapsed = time.time() - start
 
         if not Path(tmp).exists() or Path(tmp).stat().st_size == 0:
-            return False, 999.0, 0.0
+            return False, 999.0, 0.0, None
 
-        img = Image.open(tmp).convert("L")
-        blur = float(cv2.Laplacian(np.array(img), cv2.CV_64F).var())
-        return True, min(elapsed, 5.0), blur
+        arr = np.array(Image.open(tmp).convert("L"))
+        blur = float(cv2.Laplacian(arr, cv2.CV_64F).var())
+        return True, min(elapsed, 5.0), blur, frame_phash(arr)
     except Exception:
-        return False, 999.0, 0.0
+        return False, 999.0, 0.0, None
     finally:
         Path(tmp).unlink(missing_ok=True)
 
 # ============================
-# ffmpeg：检测静态画面（单次调用抓多帧）
+# ffmpeg：一次调用检测 黑屏 / 静帧 / 静音
 # ============================
 
-def is_static_stream(url, timeout=12, frames=4, interval=1.0, threshold=20):
+MEAN_VOLUME_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
+
+def probe_media(url, timeout=15, frames=3, interval=1.0,
+                static_threshold=20, black_threshold=10, silent_dbfs=-70):
     """
-    通过连续采样多帧判断是否为静态画面（一次 ffmpeg 抓多帧，减少进程开销）
-    :param url: 流地址
-    :param timeout: 总超时
-    :param frames: 采样帧数（至少3）
-    :param interval: 每帧间隔秒数（至少0.5）
-    :param threshold: 相邻帧平均像素差的阈值（越大越宽松）
-    :return: True 表示静态画面
+    一次 ffmpeg 同时输出多帧（判黑屏/静帧）并用 volumedetect 判静音
+    :return: dict(black, static, silent, frame_count)
     """
-    tmpdir = tempfile.mkdtemp(prefix="static_")
+    result = {"black": False, "static": False, "silent": False, "frame_count": 0}
+    tmpdir = tempfile.mkdtemp(prefix="probe_")
     pattern = str(Path(tmpdir) / "f_%02d.jpg")
 
     try:
         cmd = [
-            "ffmpeg", "-v", "quiet", "-y",
+            "ffmpeg", "-hide_banner", "-y",
+            "-t", str(max(2, int(frames * interval) + 1)),
             "-i", url,
+            "-map", "0:v:0",
             "-vf", f"fps=1/{interval}",
             "-frames:v", str(frames),
-            pattern
+            pattern,
+            "-map", "0:a:0?",
+            "-af", "volumedetect",
+            "-f", "null", "-"
         ]
-        run_silent(cmd, timeout=timeout)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="ignore",
+            timeout=timeout
+        )
 
+        # 静音检测
+        m = MEAN_VOLUME_RE.search(proc.stderr or "")
+        if m:
+            try:
+                result["silent"] = float(m.group(1)) <= silent_dbfs
+            except ValueError:
+                pass
+
+        # 读帧
         imgs = []
         for f in sorted(Path(tmpdir).glob("f_*.jpg")):
             try:
@@ -147,22 +191,25 @@ def is_static_stream(url, timeout=12, frames=4, interval=1.0, threshold=20):
             finally:
                 f.unlink(missing_ok=True)
 
-        # 帧数不足无法判断，保守认为不是静态（避免误杀）
-        if len(imgs) < 3:
-            return False
+        result["frame_count"] = len(imgs)
+        if len(imgs) < 2:
+            return result
 
-        diffs = []
-        for i in range(len(imgs) - 1):
-            diffs.append(np.mean(cv2.absdiff(imgs[i], imgs[i+1])))
+        # 全黑
+        result["black"] = all(float(img.mean()) < black_threshold for img in imgs)
 
-        avg_diff = np.mean(diffs)
-        std_diff = np.std(diffs)
+        # 静帧（连续画面几乎不变）
+        if len(imgs) >= 3:
+            diffs = [float(np.mean(cv2.absdiff(imgs[i], imgs[i+1]))) for i in range(len(imgs)-1)]
+            avg_diff = float(np.mean(diffs))
+            std_diff = float(np.std(diffs))
+            result["static"] = bool(avg_diff < static_threshold and std_diff < static_threshold * 0.5)
 
-        return bool(avg_diff < threshold and std_diff < (threshold * 0.5))
+        return result
 
     except Exception:
-        # 出错时保守认为不是静态（避免误杀）
-        return False
+        # 出错时保守：不判无效，避免误杀
+        return result
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -194,17 +241,26 @@ def quality_score(url, source="unknown"):
 
     # 2. ffprobe / ffmpeg 检测
     ok, w, h, bitrate = probe_stream(url)
-    frame_ok, delay, blur = capture_first_frame(url)
+    frame_ok, delay, blur, phash = capture_first_frame(url)
 
     failed = (not ok) or (not frame_ok) or (w == 0) or (h == 0)
 
-    # 3. 静态画面检测（假频道）
+    # 3. 无效源检测：黑屏 / 静帧 / 静音（一次 ffmpeg 完成）
+    media = {"black": False, "static": False, "silent": False, "frame_count": 0}
     if not failed:
         try:
-            if is_static_stream(url):
-                print(f"[static] 静态画面 → {url}")
+            media = probe_media(url)
+            if media["black"]:
+                print(f"[invalid] 黑屏 → {url}")
                 failed = True
-        except:
+            elif media["static"]:
+                print(f"[invalid] 静帧/循环画面 → {url}")
+                failed = True
+            elif media["silent"]:
+                print(f"[invalid] 静音 → {url}")
+                failed = True
+        except Exception:
+            # 检测异常时保守放行，避免误杀
             pass
 
     # 4. 评分
@@ -228,6 +284,10 @@ def quality_score(url, source="unknown"):
             "bitrate": bitrate,
             "delay": delay,
             "blur": blur,
+            "phash": phash,
+            "black": media["black"],
+            "static": media["static"],
+            "silent": media["silent"],
             "raw_score": raw_score,
             "score": final_score,
             "ts": now,
@@ -243,7 +303,11 @@ def quality_score(url, source="unknown"):
         "height": h,
         "bitrate": bitrate,
         "delay": delay,
-        "blur": blur
+        "blur": blur,
+        "phash": phash,
+        "black": media["black"],
+        "static": media["static"],
+        "silent": media["silent"]
     }
 
     return final_score, False
