@@ -17,7 +17,7 @@ on:
         description: "请选择频道排序方式"
         required: true
         type: choice
-        default: "高质量 → 本地源"
+        default: "高质量 → 本地源 → 中质量"
         options:
           - 高质量 → 本地源
           - 本地源 → 高质量

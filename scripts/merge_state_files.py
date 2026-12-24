@@ -259,17 +259,34 @@ def update_upstream():
                 failed = int(info.get("failed", 0) or 0)
             except (TypeError, ValueError):
                 total, failed = 0, 0
-            if total == 0:
-                total, failed = 1, 1
-            cur = agg.setdefault(src, {"total": 0, "failed": 0})
+            # 兼容旧格式：没有 fetched 字段时按“拉取成功”处理
+            fetched = bool(info.get("fetched", True))
+            cur = agg.setdefault(src, {"total": 0, "failed": 0, "fetched": True})
             cur["total"] += total
             cur["failed"] += failed
+            cur["fetched"] = cur["fetched"] and fetched
 
     cst = timezone(timedelta(hours=8))
     now = datetime.now(cst)
     today = now.strftime("%Y-%m-%d")
 
     for src, cur in agg.items():
+        # 拉取失败 = 真失败
+        if not cur["fetched"]:
+            upstream_fail[src] = int(upstream_fail.get(src, 0) or 0) + 1
+            print(f"[upstream] {src} 拉取失败（连续 {upstream_fail[src]} 次）")
+            if upstream_fail[src] >= UPSTREAM_BLOCK_THRESHOLD:
+                blocklist[src] = {
+                    "fail_time": today,
+                    "remove_time": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
+                }
+                print(f"[upstream] {src} 连续 {UPSTREAM_BLOCK_THRESHOLD} 次失败 → 已加入黑名单")
+            continue
+
+        # 拉取成功但本次没命中该模式的白名单频道：不参与判定（列表本身没问题）
+        if cur["total"] == 0:
+            continue
+
         if cur["failed"] >= cur["total"]:
             upstream_fail[src] = int(upstream_fail.get(src, 0) or 0) + 1
             print(f"[upstream] {src} 全部失败（连续 {upstream_fail[src]} 次）")

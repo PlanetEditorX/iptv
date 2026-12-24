@@ -41,13 +41,15 @@ WHITELIST_SET = set()  # 用于快速成员判断
 BLACKLIST = []
 
 URL_SOURCE = {}              # URL → 上游源
+LOCAL_URLS = set()           # 来自 local_spider 的内网源
+SOURCE_FETCHED = {}          # 上游源 → 本次是否成功拉取
 SOURCE_TOTAL = defaultdict(int)
 SOURCE_FAIL = defaultdict(int)
 
 FILTERED_LOG = defaultdict(list)
 
 # 输出选项（命令行入口会覆盖）
-SORT_MODE = "local_high"
+SORT_MODE = "local_high_mid"
 SET_GROUP = "true"
 
 # 最低源数量
@@ -93,6 +95,63 @@ def is_numeric_channel(name: str) -> bool:
     n = name.strip()
     n = re.sub(r"[台频道]+$", "", n)
     return n.isdigit()
+
+# ============================
+# 频道名关系（用于「一个 URL 被多个频道共用」的假源判定）
+# ============================
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+def is_related_channel_name(a: str, b: str) -> bool:
+    na, nb = normalize_name(a), normalize_name(b)
+    if not na or not nb:
+        return True
+    if na == nb:
+        return True
+    # CCTV1 / CCTV13 都是 CCTV 前缀，但属于不同频道，不能算同一家族
+    if na.startswith("CCTV") and nb.startswith("CCTV"):
+        return False
+    return na.startswith(nb) or nb.startswith(na)
+
+def filter_conflicting_urls(channels):
+    """
+    同一 URL 被多个互不相关的频道名共用 → 典型假源/广告源/占位源，
+    从白名单频道里剔除（保留在非白名单频道，交给常规探测淘汰）。
+    """
+    owners = defaultdict(set)
+    for name, urls in channels.items():
+        for u in urls:
+            owners[normalize_url(u)].add(name)
+
+    dropped = 0
+    for name in list(channels.keys()):
+        if name not in WHITELIST_SET:
+            continue
+        kept = []
+        for u in channels[name]:
+            conflict = None
+            for other in owners.get(normalize_url(u), set()):
+                if other == name or is_related_channel_name(name, other):
+                    continue
+                # 只认「像频道名」的占用方：中文名，或另一个 CCTV 频道
+                if not CJK_RE.search(other) and not other.startswith("CCTV"):
+                    continue
+                conflict = other
+                break
+            if conflict:
+                dropped += 1
+                print(f"[conflict] {name} 的源同时被「{conflict}」占用，剔除 → {u}", flush=True)
+                FILTERED_LOG[name].append({
+                    "url": u,
+                    "keyword": f"shared:{conflict}",
+                    "source": URL_SOURCE.get(u),
+                })
+            else:
+                kept.append(u)
+        channels[name] = kept
+
+    print(f"[conflict] 归属冲突剔除 {dropped} 条源\n", flush=True)
+    return channels
 
 # ============================
 # 名称规范化
@@ -146,17 +205,25 @@ def is_good_url(u: str) -> bool:
 
     return True
 
-def is_local_source(url: str, from_local_spider=False) -> bool:
+def looks_local_source(url: str) -> bool:
+    """按协议/路径判断是否是内网组播源（rtp/udp/239.x/udpxy 的 /rtp/ 路径）"""
     u = url.lower()
+    return (
+        u.startswith("rtp://")
+        or u.startswith("udp://")
+        or "://239." in u
+        or "://224." in u
+        or "/rtp/" in u
+    )
+
+def is_local_source(url: str, from_local_spider=False) -> bool:
+    """
+    本地源判定：只有来自 local_spider 的内网源才算本地源
+    （上游列表里的 udpxy 地址对公网用户无意义，仍按远程源探测后自然淘汰）
+    """
     if from_local_spider:
-        return (
-            u.startswith("rtp://")
-            or u.startswith("udp://")
-            or "://239." in u
-            or "://224." in u
-            or "/rtp/" in u
-        )
-    return False  # 默认情况下不认为是本地源
+        return looks_local_source(url)
+    return url in LOCAL_URLS
 
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
@@ -214,6 +281,10 @@ def add_channel(channels, name, url, source_url=None, from_local_spider=False):
     # 本地源也要加入 channels
     if not is_good_url(url) and not is_local_source(url, from_local_spider):
         return
+
+    # 记录内网源，后续分类/跳过探测都靠这个集合
+    if from_local_spider and looks_local_source(url):
+        LOCAL_URLS.add(url)
 
     if source_url == "local_spider":
         URL_SOURCE[url] = "local_spider"
@@ -348,7 +419,8 @@ def detect_and_sort_urls(name, urls, is_entertainment=False):
             info = cache.get(url, {})
             w = info.get("width", 0)
             h = info.get("height", 0)
-            if w >= 1280 and h >= 720:
+            # 媒体频道量大，仍要求有效分辨率，但不再把 720p 以下一律判死
+            if w >= 1024 and h >= 576:
                 filtered[url] = score
         results = filtered
 
@@ -362,6 +434,9 @@ SORTED_CACHE = {}
 # 同一频道名下的源，首帧指纹应基本一致（同一时刻同一节目）
 PHASH_MAX_DISTANCE = 12
 PHASH_MIN_SAMPLES = 4
+# 首帧指纹比的是「同一时刻的画面」，而各源是先后几分钟探测的，节目内容本就不同，
+# 因此这个过滤会随机误杀；已停用，改由台标共识（filter_watermark）承担。
+PHASH_FILTER_ENABLED = False
 
 def filter_consistent(name, urls):
     """
@@ -400,21 +475,83 @@ def filter_consistent(name, urls):
     print(f"[phash] {name} 剔除 {len(dropped)} 个画面与同频道不一致的源", flush=True)
     return [u for u in urls if u not in dropped]
 
+# 同一频道名下，角部「在播台标」区域应一致（指路牌/广告台会明显偏离）
+WM_MAX_DIFF_BITS = 110     # 512 bit 里允许的差异位数（实测：同频道多为 1~30，异频道 ≥190）
+WM_MIN_SAMPLES = 4         # 至少几条源带指纹才做共识判断
+WM_MIN_CONSENSUS = 5       # 主力台标簇至少要有几条源，否则视为判断不确定
+WM_MAX_DROP_RATIO = 0.25   # 单频道最多剔除比例，超过说明是渲染差异而非假源
+
+def wm_diff(a, b):
+    try:
+        return bin(int(a) ^ int(b)).count("1")
+    except (TypeError, ValueError):
+        return 512
+
+def filter_watermark(name, urls):
+    """
+    同频道多源台标共识：角部区域（左/右上）指纹与同频道其他源都不相似的源剔除。
+    只在样本足够、且剔除后仍有多数源时才动手，避免误杀。
+    """
+    if len(urls) < WM_MIN_SAMPLES:
+        return urls
+
+    samples = []
+    for u in urls:
+        info = cache.get(normalize_url(u), {})
+        tl, tr = info.get("wm_tl"), info.get("wm_tr")
+        if isinstance(tl, int) and isinstance(tr, int):
+            samples.append((u, tl, tr))
+
+    if len(samples) < WM_MIN_SAMPLES:
+        return urls
+
+    agrees = {}
+    for u, tl, tr in samples:
+        agree = 0
+        for v, vl, vr in samples:
+            if v == u:
+                continue
+            if min(wm_diff(tl, vl), wm_diff(tr, vr)) <= WM_MAX_DIFF_BITS:
+                agree += 1
+        agrees[u] = agree
+
+    consensus = max(agrees.values()) + 1 if agrees else 0
+    dropped = {u for u, n in agrees.items() if n == 0}
+
+    if not dropped:
+        return urls
+
+    # 没有形成明显的主力台标簇 → 说明这台本身各源渲染差异大，不做剔除
+    if consensus < WM_MIN_CONSENSUS:
+        print(f"[watermark] {name} 台标无共识（最大簇 {consensus}），跳过台标过滤", flush=True)
+        return urls
+
+    if len(dropped) > len(urls) * WM_MAX_DROP_RATIO or len(urls) - len(dropped) < 2:
+        print(f"[watermark] {name} 台标剔除比例过高（{len(dropped)}/{len(urls)}），跳过台标过滤", flush=True)
+        return urls
+
+    print(f"[watermark] {name} 剔除 {len(dropped)} 个台标与同频道不一致的源（主力簇 {consensus} 条）", flush=True)
+    return [u for u in urls if u not in dropped]
+
 def get_sorted_urls(name, urls, is_entertainment=False):
     key = (name, is_entertainment)
     if key not in SORTED_CACHE:
         sorted_urls = detect_and_sort_urls(name, urls, is_entertainment)
-        SORTED_CACHE[key] = filter_consistent(name, sorted_urls)
+        if PHASH_FILTER_ENABLED:
+            sorted_urls = filter_consistent(name, sorted_urls)
+        SORTED_CACHE[key] = filter_watermark(name, sorted_urls)
     return SORTED_CACHE[key]
 
 def score_of(url):
+    if is_local_source(url):
+        return 100.0
     return cache.get(normalize_url(url), {}).get("score", 0)
 
 def split_by_quality(sorted_urls):
-    """远程源分级：高 >90 / 中 80~90 / 低 <=80"""
+    """远程源分级：高 >90 / 中 75~90 / 低 <=75"""
     high = [u for u in sorted_urls if score_of(u) > 90]
-    mid = [u for u in sorted_urls if 80 < score_of(u) <= 90]
-    low = [u for u in sorted_urls if score_of(u) <= 80]
+    mid = [u for u in sorted_urls if 75 < score_of(u) <= 90]
+    low = [u for u in sorted_urls if score_of(u) <= 75]
     return high, mid, low
 
 # ============================
@@ -676,7 +813,7 @@ def build_output_m3u(channels, mode, whitelist_order):
                 norm_url = normalize_url(url)
                 info = cache.get(norm_url, {})
 
-                score = info.get("score", 0)
+                score = score_of(url)
                 w = info.get("width", 0)
                 h = info.get("height", 0)
                 bitrate = info.get("bitrate", 0)
@@ -697,7 +834,7 @@ def build_output_m3u(channels, mode, whitelist_order):
                     f'score="{score:.1f}" '
                     f'resolution="{res}" '
                     f'bitrate="{bitrate}" '
-                    f'delay="{delay}" '
+                    f'delay="{delay:.2f}" '
                     f'blur="{blur:.2f}" '
                     f'best="{best_flag}" '
                     f'rank="{idx}" '
@@ -716,12 +853,16 @@ def build_output_m3u(channels, mode, whitelist_order):
 def save_source_stats(mode, live_sources):
     stats = {}
     for src, _label in live_sources:
+        fetched = SOURCE_FETCHED.get(src, False)
         stats[src] = {
             "total": SOURCE_TOTAL.get(src, 0),
             "failed": SOURCE_FAIL.get(src, 0),
+            "fetched": fetched,
         }
-        if stats[src]["total"] == 0:
-            print(f"[source] {src} 未取到任何源（可能被墙/失效）")
+        if not fetched:
+            print(f"[source] {src} 拉取失败（被墙/失效）")
+        elif stats[src]["total"] == 0:
+            print(f"[source] {src} 拉取成功但没命中任何频道")
 
     save_json(STATE_DIR / f"source_stats_{mode}.json", stats)
     print(f"[source] 已写入 source_stats_{mode}.json（{len(stats)} 个上游）")
@@ -804,6 +945,7 @@ def main(mode):
     # 解析所有上游源
     for src, label in live_sources:
         content = fetch_text(src)
+        SOURCE_FETCHED[src] = bool(content and content.strip())
         detect_and_parse(content, channels, source_url=src)
 
     # 解析本地 spider 源
@@ -812,6 +954,9 @@ def main(mode):
         print("[local spider] 加载本地 spider 源")
         content = local_file.read_text(encoding="utf-8")
         detect_and_parse(content, channels, source_url="local_spider", from_local_spider=True)
+
+    # 剔除「一个 URL 挂多个不相关频道名」的假源/占位源
+    filter_conflicting_urls(channels)
 
     # ============================
     # 输出 TXT / M3U（永远生成文件）
@@ -846,9 +991,9 @@ def main(mode):
 if __name__ == "__main__":
     # 类型
     mode = sys.argv[1] if len(sys.argv) > 1 else "cctv"
-    # 排序
-    raw_sort_mode = sys.argv[2] if len(sys.argv) > 2 else "本地源 → 高质量"
-    SORT_MODE = SORT_MODE_MAP.get(raw_sort_mode, "local_high")
+    # 排序（定时任务不传参 / CI 传空串时用默认：本地源 → 高质量 → 中质量）
+    raw_sort_mode = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+    SORT_MODE = SORT_MODE_MAP.get(raw_sort_mode, "local_high_mid")
     # 分类
     SET_GROUP = sys.argv[3] if len(sys.argv) > 3 else "true"
     main(mode)

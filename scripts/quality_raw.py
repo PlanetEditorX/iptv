@@ -28,6 +28,9 @@ cache = {}
 RAW_RESULTS = {}
 EXPIRE_SECONDS = 24 * 3600
 
+# 评分/检测算法版本：版本不一致的缓存条目视为过期，强制重新检测
+SCORE_VERSION = 3
+
 # ============================
 # JSON 工具
 # ============================
@@ -142,13 +145,44 @@ def capture_first_frame(url, timeout=8):
 
 MEAN_VOLUME_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
 
-def probe_media(url, timeout=15, frames=3, interval=1.0,
-                static_threshold=20, black_threshold=10, silent_dbfs=-70):
+
+# ============================
+# 台标区域指纹（同频道多源共识用）
+# ============================
+
+WM_COLS = 32
+WM_ROWS = 16
+WM_BAND_X = 0.30   # 左上/右上取画面宽度 30%
+WM_BAND_Y = 0.20   # 顶部 20% 高度
+
+
+def region_signature(gray, band_x=WM_BAND_X, band_y=WM_BAND_Y, right=False):
     """
-    一次 ffmpeg 同时输出多帧（判黑屏/静帧）并用 volumedetect 判静音
-    :return: dict(black, static, silent, frame_count)
+    取角部区域 → 缩小到 32x16 → Otsu 二值化 → 512 bit 指纹。
+    台标是画面里最稳定的白色高亮结构，同频道不同源应该高度相似。
     """
-    result = {"black": False, "static": False, "silent": False, "frame_count": 0}
+    try:
+        h, w = gray.shape
+        bh, bw = max(1, int(band_y * h)), max(1, int(band_x * w))
+        crop = gray[0:bh, (w - bw):w] if right else gray[0:bh, 0:bw]
+        if crop.size == 0:
+            return None
+        small = cv2.resize(crop, (WM_COLS, WM_ROWS), interpolation=cv2.INTER_AREA)
+        _, binimg = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return int.from_bytes(np.packbits((binimg > 0).astype(np.uint8)).tobytes(), "big")
+    except Exception:
+        return None
+
+
+def probe_media(url, timeout=25, frames=6, interval=1.0,
+                static_threshold=8, black_threshold=10, silent_dbfs=-75):
+    """
+    一次 ffmpeg 同时输出多帧（判黑屏/静帧/冻结）并用 volumedetect 判静音
+    采样窗口拉长到 6 帧 / 6s，跨过 HLS 分段边界，避免重复帧误判静帧
+    :return: dict(black, static, frozen, silent, frame_count)
+    """
+    result = {"black": False, "static": False, "frozen": False,
+              "silent": False, "frame_count": 0, "wm_tl": None, "wm_tr": None}
     tmpdir = tempfile.mkdtemp(prefix="probe_")
     pattern = str(Path(tmpdir) / "f_%02d.jpg")
 
@@ -195,15 +229,28 @@ def probe_media(url, timeout=15, frames=3, interval=1.0,
         if len(imgs) < 2:
             return result
 
+        # 台标指纹：多帧取中位数（内容变化、台标稳定）
+        shapes = {img.shape for img in imgs}
+        if len(shapes) == 1:
+            med = np.median(np.stack(imgs), axis=0).astype(np.uint8)
+            result["wm_tl"] = region_signature(med)
+            result["wm_tr"] = region_signature(med, right=True)
+
         # 全黑
         result["black"] = all(float(img.mean()) < black_threshold for img in imgs)
 
-        # 静帧（连续画面几乎不变）
+        # 冻结（逐帧完全相同）/ 静帧（连续画面几乎不变）
         if len(imgs) >= 3:
+            result["frozen"] = all(np.array_equal(imgs[0], img) for img in imgs[1:])
+
             diffs = [float(np.mean(cv2.absdiff(imgs[i], imgs[i+1]))) for i in range(len(imgs)-1)]
             avg_diff = float(np.mean(diffs))
             std_diff = float(np.std(diffs))
-            result["static"] = bool(avg_diff < static_threshold and std_diff < static_threshold * 0.5)
+            result["static"] = bool(
+                not result["frozen"]
+                and avg_diff < static_threshold
+                and std_diff < static_threshold * 0.5
+            )
 
         return result
 
@@ -232,12 +279,13 @@ def map_to_0_100(raw_score):
 def quality_score(url, source="unknown"):
     now = time.time()
 
-    # 1. 缓存命中
+    # 1. 缓存命中（算法版本不一致时重新检测）
     with cache_lock:
         if url in cache:
-            ts = cache[url].get("ts", 0)
-            if now - ts < EXPIRE_SECONDS:
-                return cache[url]["score"], True
+            entry = cache[url]
+            ts = entry.get("ts", 0)
+            if entry.get("score_v") == SCORE_VERSION and now - ts < EXPIRE_SECONDS:
+                return entry["score"], True
 
     # 2. ffprobe / ffmpeg 检测
     ok, w, h, bitrate = probe_stream(url)
@@ -245,19 +293,21 @@ def quality_score(url, source="unknown"):
 
     failed = (not ok) or (not frame_ok) or (w == 0) or (h == 0)
 
-    # 3. 无效源检测：黑屏 / 静帧 / 静音（一次 ffmpeg 完成）
-    media = {"black": False, "static": False, "silent": False, "frame_count": 0}
+    # 3. 无效源检测：黑屏 / 冻结 / 静音（一次 ffmpeg 完成）
+    #    静帧只扣分，不再直接判无效，避免静态画面的正常直播被误杀
+    media = {"black": False, "static": False, "frozen": False,
+             "silent": False, "frame_count": 0, "wm_tl": None, "wm_tr": None}
     if not failed:
         try:
             media = probe_media(url)
             if media["black"]:
-                print(f"[invalid] 黑屏 → {url}")
+                print(f"[invalid] 黑屏 → {url}", flush=True)
                 failed = True
-            elif media["static"]:
-                print(f"[invalid] 静帧/循环画面 → {url}")
+            elif media["frozen"]:
+                print(f"[invalid] 画面冻结（逐帧相同）→ {url}", flush=True)
                 failed = True
             elif media["silent"]:
-                print(f"[invalid] 静音 → {url}")
+                print(f"[invalid] 静音 → {url}", flush=True)
                 failed = True
         except Exception:
             # 检测异常时保守放行，避免误杀
@@ -267,11 +317,18 @@ def quality_score(url, source="unknown"):
     if failed:
         raw_score = -100
     else:
-        resolution_score = (w * h) / 50000
+        # 分辨率分：1080p 封顶 40，720p≈31，576p≈14，保证低分辨率不被数学判死
+        resolution_score = min((w * h) / 50000 * 1.7, 40.0)
         blur_score = min(blur / 20, 20)
-        delay_penalty = min(delay, 5) * 15
+        # 首帧延迟惩罚：4 分/秒、最多 20 分，避免网络抖动决定生死
+        delay_penalty = min(delay, 5) * 4
 
         raw_score = resolution_score + blur_score - delay_penalty
+
+        # 静帧/循环画面：降到中质量档，不判死
+        if media["static"]:
+            print(f"[static] 静帧画面，降分处理 → {url}", flush=True)
+            raw_score = min(raw_score, 15.0)
 
     # 5. 映射到 0~100
     final_score = map_to_0_100(raw_score)
@@ -287,9 +344,13 @@ def quality_score(url, source="unknown"):
             "phash": phash,
             "black": media["black"],
             "static": media["static"],
+            "frozen": media["frozen"],
             "silent": media["silent"],
+            "wm_tl": media["wm_tl"],
+            "wm_tr": media["wm_tr"],
             "raw_score": raw_score,
             "score": final_score,
+            "score_v": SCORE_VERSION,
             "ts": now,
             "source": source
         }
@@ -307,10 +368,14 @@ def quality_score(url, source="unknown"):
         "phash": phash,
         "black": media["black"],
         "static": media["static"],
-        "silent": media["silent"]
+        "frozen": media["frozen"],
+        "silent": media["silent"],
+        "wm_tl": media["wm_tl"],
+        "wm_tr": media["wm_tr"]
     }
 
     return final_score, False
+
 
 # ============================
 # 保存（cache + raw_results）
