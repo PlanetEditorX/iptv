@@ -120,7 +120,6 @@ CCTV13,http://107.150.60.122/live/cctv13hd.m3u8
 
 辽宁卫视,http://sagrad.org:8181/3m1080p/lnws.m3u8
 
-河南卫视,http://tvcdn.stream3.hndt.com/tv/65c4a6d5017e1000b2b6ea2500000000_transios/playlist.m3u8?wsSecret=9b88e4e8f16eabe2bc49796304597131&wsTime=1798085026
 河南卫视,http://tvcdn.stream3.hndt.com/tv/65c4a6d5017e1000b2b6ea2500000000_transios/playlist.m3u8?wsSecret=79fb7b334e63c8c072035182b53fe65c&wsTime=1798081582
 河南卫视,http://lxajh.top/tv/hn.php?id=hnws
 

@@ -189,11 +189,9 @@ http://63.141.230.178:82/gslb/zbdq5.m3u8?id=tjwshd
 http://204.12.221.218:8181/3m1080p/tjws.m3u8
 #EXTINF:-1 tvg-id="辽宁卫视" tvg-name="辽宁卫视" tvg-logo="https://live.fanmingming.cn/tv/%E8%BE%BD%E5%AE%81%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="95.9" resolution="1920x1080" bitrate="0" delay="0.5647304058074951" blur="128.56" best="yes" rank="1" local="no",辽宁卫视
 http://sagrad.org:8181/3m1080p/lnws.m3u8
-#EXTINF:-1 tvg-id="河南卫视" tvg-name="河南卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8D%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="99.1" resolution="1920x1080" bitrate="0" delay="0.21643543243408203" blur="426.56" best="yes" rank="1" local="no",河南卫视
-http://tvcdn.stream3.hndt.com/tv/65c4a6d5017e1000b2b6ea2500000000_transios/playlist.m3u8?wsSecret=9b88e4e8f16eabe2bc49796304597131&wsTime=1798085026
-#EXTINF:-1 tvg-id="河南卫视" tvg-name="河南卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8D%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="98.9" resolution="1920x1080" bitrate="0" delay="0.1641368865966797" blur="343.65" best="no" rank="2" local="no",河南卫视
+#EXTINF:-1 tvg-id="河南卫视" tvg-name="河南卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8D%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="98.9" resolution="1920x1080" bitrate="0" delay="0.1641368865966797" blur="343.65" best="yes" rank="1" local="no",河南卫视
 http://tvcdn.stream3.hndt.com/tv/65c4a6d5017e1000b2b6ea2500000000_transios/playlist.m3u8?wsSecret=79fb7b334e63c8c072035182b53fe65c&wsTime=1798081582
-#EXTINF:-1 tvg-id="河南卫视" tvg-name="河南卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8D%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="95.2" resolution="1920x1080" bitrate="0" delay="1.4667580127716064" blur="356.51" best="no" rank="3" local="no",河南卫视
+#EXTINF:-1 tvg-id="河南卫视" tvg-name="河南卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8D%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="95.2" resolution="1920x1080" bitrate="0" delay="1.4667580127716064" blur="356.51" best="no" rank="2" local="no",河南卫视
 http://lxajh.top/tv/hn.php?id=hnws
 #EXTINF:-1 tvg-id="河北卫视" tvg-name="河北卫视" tvg-logo="https://live.fanmingming.cn/tv/%E6%B2%B3%E5%8C%97%E5%8D%AB%E8%A7%86.png" group-title="电视频道" score="99.9" resolution="3840x2160" bitrate="0" delay="5.0" blur="24.16" best="yes" rank="1" local="no",河北卫视
 https://event.pull.hebtv.com/live/live101.m3u8
